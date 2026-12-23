@@ -1,6 +1,7 @@
 //! Lightweight native Win32 popup flyouts for MiniShell (Battery, Calendar, Language, Tray, Notifications).
 
 use crate::audio::{get_volume, set_volume, toggle_mute};
+use crate::bluetooth::{get_bluetooth_snapshot, toggle_bluetooth, BluetoothSnapshot};
 use crate::notif::{clear_all_notifications, fetch_notifications, remove_notification, NotifItem};
 use crate::tailscale::{get_tailscale_snapshot, toggle_tailscale, TailscaleSnapshot};
 use crate::theme::*;
@@ -22,6 +23,7 @@ pub enum FlyoutKind {
     Tray,
     Notifications,
     Wifi,
+    Bluetooth,
     Volume,
     Power,
 }
@@ -51,6 +53,7 @@ struct FlyoutState {
     notifs: Vec<NotifItem>,
     wifi: WifiSnapshot,
     tailscale: TailscaleSnapshot,
+    bluetooth: BluetoothSnapshot,
     vol_pct: u8,
     vol_muted: bool,
     vol_dragging: bool,
@@ -333,7 +336,8 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
         }
         FlyoutKind::Wifi => {
             let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
-            let net_bottom = st.height - 1 - ts_h;
+            let bt_h = if st.bluetooth.available { s(st.dpi, 38) } else { 0 };
+            let net_bottom = st.height - 1 - ts_h - bt_h;
             if st.wifi.nets.is_empty() {
                 SelectObject(hdc, st.font_body);
                 SetTextColor(hdc, text_secondary().colorref());
@@ -384,14 +388,37 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     DrawTextW(hdc, sgw.as_ptr(), -1, &mut r_sig, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
+            if st.bluetooth.available {
+                let bt_top = net_bottom;
+                let bt_bot = net_bottom + bt_h;
+                fill_solid(hdc, &RECT { left: 1, top: bt_top, right: st.width - 1, bottom: bt_top + 1 }, border_color());
+                let rc = RECT { left: 1, top: bt_top + 1, right: st.width - 1, bottom: bt_bot };
+                if st.hover_idx == 101 {
+                    fill_solid(hdc, &rc, item_hover());
+                } else if st.bluetooth.on {
+                    fill_solid(hdc, &rc, item_active());
+                    fill_solid(hdc, &RECT { left: 1, top: bt_top + 1, right: 4, bottom: bt_bot }, accent_color());
+                }
+                SelectObject(hdc, st.font_body);
+                SetTextColor(hdc, if st.bluetooth.on { accent_color().colorref() } else { text_primary().colorref() });
+                let mut r_lbl = RECT { left: s(st.dpi, 14), top: bt_top + 1, right: st.width - s(st.dpi, 58), bottom: bt_bot };
+                let lw = wide(if st.bluetooth.on { "Bluetooth  ›" } else { "Bluetooth (Off)" });
+                DrawTextW(hdc, lw.as_ptr(), -1, &mut r_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                SetTextColor(hdc, if st.bluetooth.on { accent_color().colorref() } else { text_secondary().colorref() });
+                let stxt = wide(if st.bluetooth.on { "ON" } else { "OFF" });
+                let mut r_st = RECT { left: st.width - s(st.dpi, 56), top: bt_top + 1, right: st.width - s(st.dpi, 10), bottom: bt_bot };
+                DrawTextW(hdc, stxt.as_ptr(), -1, &mut r_st, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
             if st.tailscale.installed {
-                fill_solid(hdc, &RECT { left: 1, top: net_bottom, right: st.width - 1, bottom: net_bottom + 1 }, border_color());
-                let rc = RECT { left: 1, top: net_bottom + 1, right: st.width - 1, bottom: st.height - 1 };
+                let ts_top = net_bottom + bt_h;
+                fill_solid(hdc, &RECT { left: 1, top: ts_top, right: st.width - 1, bottom: ts_top + 1 }, border_color());
+                let rc = RECT { left: 1, top: ts_top + 1, right: st.width - 1, bottom: st.height - 1 };
                 if st.hover_idx == 100 {
                     fill_solid(hdc, &rc, item_hover());
                 } else if st.tailscale.running {
                     fill_solid(hdc, &rc, item_active());
-                    fill_solid(hdc, &RECT { left: 1, top: net_bottom + 1, right: 4, bottom: st.height - 1 }, accent_color());
+                    fill_solid(hdc, &RECT { left: 1, top: ts_top + 1, right: 4, bottom: st.height - 1 }, accent_color());
                 }
                 SelectObject(hdc, st.font_body);
                 SetTextColor(hdc, if st.tailscale.running { accent_color().colorref() } else { text_primary().colorref() });
@@ -402,15 +429,66 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                 } else {
                     "Tailscale (Off)".to_string()
                 };
-                let mut r_lbl = RECT { left: s(st.dpi, 14), top: net_bottom + 1, right: st.width - s(st.dpi, 58), bottom: st.height - 1 };
+                let mut r_lbl = RECT { left: s(st.dpi, 14), top: ts_top + 1, right: st.width - s(st.dpi, 58), bottom: st.height - 1 };
                 let lw = wide(&label);
                 DrawTextW(hdc, lw.as_ptr(), -1, &mut r_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 SetTextColor(hdc, if st.tailscale.running { accent_color().colorref() } else { text_secondary().colorref() });
                 let stxt = wide(if st.tailscale.running { "ON" } else { "OFF" });
-                let mut r_st = RECT { left: st.width - s(st.dpi, 56), top: net_bottom + 1, right: st.width - s(st.dpi, 10), bottom: st.height - 1 };
+                let mut r_st = RECT { left: st.width - s(st.dpi, 56), top: ts_top + 1, right: st.width - s(st.dpi, 10), bottom: st.height - 1 };
                 DrawTextW(hdc, stxt.as_ptr(), -1, &mut r_st, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
+        }
+        FlyoutKind::Bluetooth => {
+            let hdr_h = s(st.dpi, 32);
+            let ftr_h = s(st.dpi, 32);
+            SelectObject(hdc, st.font_title);
+            SetTextColor(hdc, text_primary().colorref());
+            let mut r_hdr = RECT { left: s(st.dpi, 14), top: 1, right: st.width - s(st.dpi, 62), bottom: 1 + hdr_h };
+            let hw = wide("Bluetooth");
+            DrawTextW(hdc, hw.as_ptr(), -1, &mut r_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, st.font_body);
+            SetTextColor(hdc, if st.bluetooth.on { accent_color().colorref() } else { text_secondary().colorref() });
+            let mut r_tgl = RECT { left: st.width - s(st.dpi, 58), top: 1, right: st.width - s(st.dpi, 10), bottom: 1 + hdr_h };
+            let tw = wide(if st.bluetooth.on { "ON" } else { "OFF" });
+            DrawTextW(hdc, tw.as_ptr(), -1, &mut r_tgl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            fill_solid(hdc, &RECT { left: 1, top: hdr_h, right: st.width - 1, bottom: hdr_h + 1 }, border_color());
+
+            let body_top = 1 + hdr_h;
+            let body_bot = st.height - 1 - ftr_h;
+            if st.bluetooth.devices.is_empty() {
+                SelectObject(hdc, st.font_body);
+                SetTextColor(hdc, text_secondary().colorref());
+                let mut r_msg = RECT { left: pad, top: body_top, right: st.width - pad, bottom: body_bot };
+                let mw = wide("No paired devices");
+                DrawTextW(hdc, mw.as_ptr(), -1, &mut r_msg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                let row_h = s(st.dpi, 34);
+                for (i, d) in st.bluetooth.devices.iter().take(7).enumerate() {
+                    let top = body_top + i as i32 * row_h;
+                    let rc = RECT { left: 1, top, right: st.width - 1, bottom: top + row_h };
+                    if d.connected {
+                        fill_solid(hdc, &rc, item_active());
+                        fill_solid(hdc, &RECT { left: 1, top, right: 4, bottom: top + row_h }, accent_color());
+                    }
+                    SelectObject(hdc, st.font_body);
+                    SetTextColor(hdc, if d.connected { accent_color().colorref() } else { text_primary().colorref() });
+                    let mut r_name = RECT { left: s(st.dpi, 14), top, right: st.width - s(st.dpi, 78), bottom: top + row_h };
+                    let nw = wide(&d.name);
+                    DrawTextW(hdc, nw.as_ptr(), -1, &mut r_name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SetTextColor(hdc, text_secondary().colorref());
+                    let mut r_st = RECT { left: st.width - s(st.dpi, 76), top, right: st.width - s(st.dpi, 10), bottom: top + row_h };
+                    let sw = wide(if d.connected { "Connected" } else { "Paired" });
+                    DrawTextW(hdc, sw.as_ptr(), -1, &mut r_st, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+
+            fill_solid(hdc, &RECT { left: 1, top: body_bot, right: st.width - 1, bottom: body_bot + 1 }, border_color());
+            SelectObject(hdc, st.font_body);
+            SetTextColor(hdc, text_secondary().colorref());
+            let mut r_ftr = RECT { left: 1, top: body_bot + 1, right: st.width - 1, bottom: st.height - 1 };
+            let fw = wide("Bluetooth settings…");
+            DrawTextW(hdc, fw.as_ptr(), -1, &mut r_ftr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         FlyoutKind::Volume => {
             SelectObject(hdc, st.font_big);
@@ -614,9 +692,12 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         }
                     } else if st.kind == FlyoutKind::Wifi {
                         let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
-                        let net_bottom = st.height - 1 - ts_h;
-                        if st.tailscale.installed && y >= net_bottom && y < st.height - 1 {
+                        let bt_h = if st.bluetooth.available { s(st.dpi, 38) } else { 0 };
+                        let net_bottom = st.height - 1 - ts_h - bt_h;
+                        if st.tailscale.installed && y >= net_bottom + bt_h && y < st.height - 1 {
                             100
+                        } else if st.bluetooth.available && y >= net_bottom && y < net_bottom + bt_h {
+                            101
                         } else if !st.wifi.nets.is_empty() {
                             let start_y = 1 + s(st.dpi, 28);
                             let row_h = s(st.dpi, 34);
@@ -647,7 +728,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
         WM_LBUTTONUP => {
             let x = loword(lparam) as i32;
             let y = hiword(lparam) as i32;
-            enum ClickAct { Lang(HWND, HKL, HWND), Tray(TrayIcon), TrayPin(String, HWND), Wifi(String, bool, f32), TailscaleToggle(bool), ClearNotifs, DismissNotif(u32), OpenNotif(u32, String, HWND), Power(i32) }
+            enum ClickAct { Lang(HWND, HKL, HWND), Tray(TrayIcon), TrayPin(String, HWND), Wifi(String, bool, f32), TailscaleToggle(bool), BluetoothToggle(bool), OpenBluetooth(i32, i32, f32, HWND), OpenBtSettings, ClearNotifs, DismissNotif(u32), OpenNotif(u32, String, HWND), Power(i32) }
             let pick = FLYOUT_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let st = borrow.as_mut()?;
@@ -707,11 +788,31 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                             return Some(ClickAct::Tray(it.clone()));
                         }
                     }
+                } else if st.kind == FlyoutKind::Bluetooth {
+                    let hdr_h = s(st.dpi, 32);
+                    let ftr_h = s(st.dpi, 32);
+                    if y <= 1 + hdr_h && x >= st.width - s(st.dpi, 60) {
+                        return Some(ClickAct::BluetoothToggle(st.bluetooth.on));
+                    }
+                    if y >= st.height - 1 - ftr_h {
+                        return Some(ClickAct::OpenBtSettings);
+                    }
+                    if y > 1 + hdr_h && !st.bluetooth.devices.is_empty() {
+                        return Some(ClickAct::OpenBtSettings);
+                    }
+                    return None;
                 } else if st.kind == FlyoutKind::Wifi {
                     let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
-                    let net_bottom = st.height - 1 - ts_h;
-                    if st.tailscale.installed && y >= net_bottom && y < st.height - 1 {
+                    let bt_h = if st.bluetooth.available { s(st.dpi, 38) } else { 0 };
+                    let net_bottom = st.height - 1 - ts_h - bt_h;
+                    if st.tailscale.installed && y >= net_bottom + bt_h && y < st.height - 1 {
                         return Some(ClickAct::TailscaleToggle(st.tailscale.running));
+                    }
+                    if st.bluetooth.available && y >= net_bottom && y < net_bottom + bt_h {
+                        if x >= st.width - s(st.dpi, 58) {
+                            return Some(ClickAct::BluetoothToggle(st.bluetooth.on));
+                        }
+                        return Some(ClickAct::OpenBluetooth(st.target_x + st.width, st.target_y, st.dpi, st.bar_hwnd));
                     }
                     if !st.wifi.nets.is_empty() {
                         let start_y = 1 + s(st.dpi, 28);
@@ -757,6 +858,33 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                     }
                     ClickAct::TailscaleToggle(running) => {
                         toggle_tailscale(running);
+                        FLYOUT_STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.tailscale.running = !running;
+                            }
+                        });
+                        InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        return 0;
+                    }
+                    ClickAct::BluetoothToggle(on) => {
+                        toggle_bluetooth(on);
+                        FLYOUT_STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.bluetooth.on = !on;
+                            }
+                        });
+                        InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        return 0;
+                    }
+                    ClickAct::OpenBluetooth(ar, ay, dpi, bar_hwnd) => {
+                        DestroyWindow(hwnd);
+                        toggle_flyout(FlyoutKind::Bluetooth, ar, ay, false, dpi, bar_hwnd);
+                        return 0;
+                    }
+                    ClickAct::OpenBtSettings => {
+                        let op = wide("open");
+                        let exe = wide("DevicePairingWizard.exe");
+                        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), exe.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
                     }
                     ClickAct::ClearNotifs => {
                         clear_all_notifications();
@@ -971,6 +1099,12 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
     } else {
         TailscaleSnapshot::default()
     };
+    let bluetooth = if kind == FlyoutKind::Wifi || kind == FlyoutKind::Bluetooth {
+        crate::bluetooth::refresh_now();
+        get_bluetooth_snapshot()
+    } else {
+        BluetoothSnapshot::default()
+    };
     let (vol_pct, vol_muted) = if kind == FlyoutKind::Volume { get_volume() } else { (0, false) };
     let update_pending = if kind == FlyoutKind::Power { is_update_pending() } else { false };
 
@@ -991,12 +1125,23 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
         }
         FlyoutKind::Wifi => {
             let ts_h = if tailscale.installed { s(dpi, 38) } else { 0 };
+            let bt_h = if bluetooth.available { s(dpi, 38) } else { 0 };
             if wifi.nets.is_empty() {
-                (s(dpi, 240), s(dpi, 56) + ts_h)
+                (s(dpi, 240), s(dpi, 56) + ts_h + bt_h)
             } else {
                 let rows = wifi.nets.len().min(7) as i32;
-                (s(dpi, 260), 2 + s(dpi, 28) + rows * s(dpi, 34) + ts_h)
+                (s(dpi, 260), 2 + s(dpi, 28) + rows * s(dpi, 34) + ts_h + bt_h)
             }
+        }
+        FlyoutKind::Bluetooth => {
+            let hdr_h = s(dpi, 32);
+            let ftr_h = s(dpi, 32);
+            let body_h = if bluetooth.devices.is_empty() {
+                s(dpi, 54)
+            } else {
+                (bluetooth.devices.len().min(7) as i32) * s(dpi, 34)
+            };
+            (s(dpi, 260), 2 + hdr_h + body_h + ftr_h)
         }
         FlyoutKind::Volume => (s(dpi, 240), s(dpi, 88)),
         FlyoutKind::Power => {
@@ -1069,6 +1214,7 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
                 notifs,
                 wifi,
                 tailscale,
+                bluetooth,
                 vol_pct,
                 vol_muted,
                 vol_dragging: false,

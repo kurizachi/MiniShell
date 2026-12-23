@@ -4,6 +4,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod bluetooth;
 mod flyout;
 mod mic;
 mod notif;
@@ -2136,6 +2137,7 @@ fn main() {
         tray::init_tray_server(as_shell);
         notif::start_notif_watcher();
         wifi::start_wifi_watcher();
+        bluetooth::start_bluetooth_watcher();
         if read_config_value("tailscale").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1") {
             tailscale::start_tailscale_watcher();
         }
