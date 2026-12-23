@@ -1,0 +1,19 @@
+[package]
+name = "mini-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight native Win32 desktop shell and taskbar replacement in zero-dependency Rust"
+license = "MIT"
+keywords = ["windows", "shell", "taskbar", "win32", "desktop"]
+categories = ["os::windows-apis"]
+
+[[bin]]
+name = "mini-shell"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
