@@ -2,6 +2,7 @@
 
 use crate::audio::{get_volume, set_volume, toggle_mute};
 use crate::notif::{clear_all_notifications, fetch_notifications, remove_notification, NotifItem};
+use crate::tailscale::{get_tailscale_snapshot, toggle_tailscale, TailscaleSnapshot};
 use crate::theme::*;
 use crate::tray::{get_tray_icons, notify_tray_click, TrayIcon};
 use crate::wifi::{connect_wifi, get_wifi_snapshot, prompt_and_connect_wifi, WifiSnapshot};
@@ -48,6 +49,7 @@ struct FlyoutState {
     tray_icons: Vec<TrayIcon>,
     notifs: Vec<NotifItem>,
     wifi: WifiSnapshot,
+    tailscale: TailscaleSnapshot,
     vol_pct: u8,
     vol_muted: bool,
     vol_dragging: bool,
@@ -322,11 +324,13 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
             }
         }
         FlyoutKind::Wifi => {
+            let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
+            let net_bottom = st.height - 1 - ts_h;
             if st.wifi.nets.is_empty() {
                 SelectObject(hdc, st.font_body);
                 SetTextColor(hdc, text_secondary().colorref());
                 let msg = wide("No Wi-Fi networks");
-                let mut r_msg = RECT { left: pad, top: pad, right: st.width - pad, bottom: st.height - pad };
+                let mut r_msg = RECT { left: pad, top: pad, right: st.width - pad, bottom: net_bottom };
                 DrawTextW(hdc, msg.as_ptr(), -1, &mut r_msg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
                 // Header showing live link speed (Rx / Tx Mbps)
@@ -365,6 +369,33 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     let sgw = wide(&w.signal);
                     DrawTextW(hdc, sgw.as_ptr(), -1, &mut r_sig, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
+            }
+            if st.tailscale.installed {
+                fill_solid(hdc, &RECT { left: 1, top: net_bottom, right: st.width - 1, bottom: net_bottom + 1 }, border_color());
+                let rc = RECT { left: 1, top: net_bottom + 1, right: st.width - 1, bottom: st.height - 1 };
+                if st.hover_idx == 100 {
+                    fill_solid(hdc, &rc, item_hover());
+                } else if st.tailscale.running {
+                    fill_solid(hdc, &rc, item_active());
+                    fill_solid(hdc, &RECT { left: 1, top: net_bottom + 1, right: 4, bottom: st.height - 1 }, accent_color());
+                }
+                SelectObject(hdc, st.font_body);
+                SetTextColor(hdc, if st.tailscale.running { accent_color().colorref() } else { text_primary().colorref() });
+                let label = if st.tailscale.running && !st.tailscale.ip.is_empty() {
+                    format!("Tailscale · {}", st.tailscale.ip)
+                } else if st.tailscale.running {
+                    "Tailscale".to_string()
+                } else {
+                    "Tailscale (Off)".to_string()
+                };
+                let mut r_lbl = RECT { left: s(st.dpi, 14), top: net_bottom + 1, right: st.width - s(st.dpi, 58), bottom: st.height - 1 };
+                let lw = wide(&label);
+                DrawTextW(hdc, lw.as_ptr(), -1, &mut r_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                SetTextColor(hdc, if st.tailscale.running { accent_color().colorref() } else { text_secondary().colorref() });
+                let stxt = wide(if st.tailscale.running { "ON" } else { "OFF" });
+                let mut r_st = RECT { left: st.width - s(st.dpi, 56), top: net_bottom + 1, right: st.width - s(st.dpi, 10), bottom: st.height - 1 };
+                DrawTextW(hdc, stxt.as_ptr(), -1, &mut r_st, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
         }
         FlyoutKind::Volume => {
@@ -567,12 +598,20 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         } else {
                             -1
                         }
-                    } else if st.kind == FlyoutKind::Wifi && !st.wifi.nets.is_empty() {
-                        let start_y = 1 + s(st.dpi, 28);
-                        let row_h = s(st.dpi, 34);
-                        let max_rows = st.wifi.nets.len().min(7) as i32;
-                        if y >= start_y && y < start_y + max_rows * row_h {
-                            (y - start_y) / row_h
+                    } else if st.kind == FlyoutKind::Wifi {
+                        let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
+                        let net_bottom = st.height - 1 - ts_h;
+                        if st.tailscale.installed && y >= net_bottom && y < st.height - 1 {
+                            100
+                        } else if !st.wifi.nets.is_empty() {
+                            let start_y = 1 + s(st.dpi, 28);
+                            let row_h = s(st.dpi, 34);
+                            let max_rows = st.wifi.nets.len().min(7) as i32;
+                            if y >= start_y && y < start_y + max_rows * row_h {
+                                (y - start_y) / row_h
+                            } else {
+                                -1
+                            }
                         } else {
                             -1
                         }
@@ -594,7 +633,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
         WM_LBUTTONUP => {
             let x = loword(lparam) as i32;
             let y = hiword(lparam) as i32;
-            enum ClickAct { Lang(HWND, HKL), Tray(TrayIcon), Wifi(String, bool, f32), ClearNotifs, DismissNotif(u32), Power(i32) }
+            enum ClickAct { Lang(HWND, HKL), Tray(TrayIcon), Wifi(String, bool, f32), TailscaleToggle(bool), ClearNotifs, DismissNotif(u32), Power(i32) }
             let pick = FLYOUT_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let st = borrow.as_mut()?;
@@ -643,12 +682,19 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         let idx = ((y - 1) / row_h) as usize;
                         return st.tray_icons.get(idx).map(|it| ClickAct::Tray(it.clone()));
                     }
-                } else if st.kind == FlyoutKind::Wifi && !st.wifi.nets.is_empty() {
-                    let start_y = 1 + s(st.dpi, 28);
-                    let row_h = s(st.dpi, 34);
-                    if y >= start_y {
-                        let idx = ((y - start_y) / row_h) as usize;
-                        return st.wifi.nets.get(idx).map(|w| ClickAct::Wifi(w.ssid.clone(), w.saved, st.dpi));
+                } else if st.kind == FlyoutKind::Wifi {
+                    let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
+                    let net_bottom = st.height - 1 - ts_h;
+                    if st.tailscale.installed && y >= net_bottom && y < st.height - 1 {
+                        return Some(ClickAct::TailscaleToggle(st.tailscale.running));
+                    }
+                    if !st.wifi.nets.is_empty() {
+                        let start_y = 1 + s(st.dpi, 28);
+                        let row_h = s(st.dpi, 34);
+                        if y >= start_y && y < net_bottom {
+                            let idx = ((y - start_y) / row_h) as usize;
+                            return st.wifi.nets.get(idx).map(|w| ClickAct::Wifi(w.ssid.clone(), w.saved, st.dpi));
+                        }
                     }
                 }
                 None
@@ -671,6 +717,9 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                             prompt_and_connect_wifi(&ssid, dpi);
                             return 0;
                         }
+                    }
+                    ClickAct::TailscaleToggle(running) => {
+                        toggle_tailscale(running);
                     }
                     ClickAct::ClearNotifs => {
                         clear_all_notifications();
@@ -837,6 +886,12 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
     } else {
         WifiSnapshot::default()
     };
+    let tailscale = if kind == FlyoutKind::Wifi {
+        crate::tailscale::refresh_now();
+        get_tailscale_snapshot()
+    } else {
+        TailscaleSnapshot::default()
+    };
     let (vol_pct, vol_muted) = if kind == FlyoutKind::Volume { get_volume() } else { (0, false) };
     let update_pending = if kind == FlyoutKind::Power { is_update_pending() } else { false };
 
@@ -856,11 +911,12 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
             }
         }
         FlyoutKind::Wifi => {
+            let ts_h = if tailscale.installed { s(dpi, 38) } else { 0 };
             if wifi.nets.is_empty() {
-                (s(dpi, 240), s(dpi, 56))
+                (s(dpi, 240), s(dpi, 56) + ts_h)
             } else {
                 let rows = wifi.nets.len().min(7) as i32;
-                (s(dpi, 260), 2 + s(dpi, 28) + rows * s(dpi, 34))
+                (s(dpi, 260), 2 + s(dpi, 28) + rows * s(dpi, 34) + ts_h)
             }
         }
         FlyoutKind::Volume => (s(dpi, 240), s(dpi, 88)),
@@ -933,6 +989,7 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
                 tray_icons,
                 notifs,
                 wifi,
+                tailscale,
                 vol_pct,
                 vol_muted,
                 vol_dragging: false,

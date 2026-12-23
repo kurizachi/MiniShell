@@ -8,6 +8,7 @@ mod flyout;
 mod mic;
 mod notif;
 mod switcher;
+mod tailscale;
 mod tasks;
 mod theme;
 mod touchpad;
@@ -1307,35 +1308,94 @@ fn shell_open(target: &str) {
 }
 
 fn start_brightness_watcher(target_hwnd: usize) {
-    use std::io::{BufRead, BufReader};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    #[repr(C)]
+    struct DisplayBrightness {
+        display_policy: u8,
+        ac_brightness: u8,
+        dc_brightness: u8,
+    }
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
+        fn DeviceIoControl(
+            h_device: HANDLE,
+            dw_io_control_code: u32,
+            lp_in_buffer: *mut c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> BOOL;
+    }
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+    const INVALID_HANDLE: HANDLE = (-1isize) as HANDLE;
+
     std::thread::spawn(move || {
-        let script = r#"
-Register-WmiEvent -Namespace root/WMI -Class WmiMonitorBrightnessEvent -SourceIdentifier BrEv | Out-Null
-while ($true) {
-    $ev = Wait-Event -SourceIdentifier BrEv
-    $b = $ev.SourceEventArgs.NewEvent.Brightness
-    if ($null -ne $b) { [Console]::Out.WriteLine($b); [Console]::Out.Flush() }
-    Remove-Event -EventIdentifier $ev.EventIdentifier
-}
-"#;
-        let Ok(mut child) = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
-            .stdout(Stdio::piped())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-        else {
-            return;
+        let path = wide("\\\\.\\LCD");
+        let h = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
         };
-        if let Some(stdout) = child.stdout.take() {
-            for line in BufReader::new(stdout).lines().flatten() {
-                if let Ok(pct) = line.trim().parse::<u8>() {
-                    unsafe {
-                        PostMessageW(target_hwnd as HWND, WM_BRIGHTNESS_CHANGED, pct.min(100) as WPARAM, 0);
+        if h.is_null() || h == INVALID_HANDLE {
+            return;
+        }
+        let mut last: Option<u8> = None;
+        loop {
+            let mut db = DisplayBrightness {
+                display_policy: 0,
+                ac_brightness: 0,
+                dc_brightness: 0,
+            };
+            let mut ret: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    h,
+                    IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut db as *mut _ as *mut c_void,
+                    std::mem::size_of::<DisplayBrightness>() as u32,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                // ucDisplayPolicy == 1 -> AC, 2 -> DC; otherwise pick whichever matches current power
+                let pct = if db.display_policy == 2 {
+                    db.dc_brightness
+                } else {
+                    db.ac_brightness
+                }
+                .min(100);
+                if let Some(prev) = last {
+                    if prev != pct {
+                        unsafe {
+                            PostMessageW(target_hwnd as HWND, WM_BRIGHTNESS_CHANGED, pct as WPARAM, 0);
+                        }
                     }
                 }
+                last = Some(pct);
             }
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
     });
 }
@@ -1981,6 +2041,9 @@ fn main() {
         tray::init_tray_server(as_shell);
         notif::start_notif_watcher();
         wifi::start_wifi_watcher();
+        if read_config_value("tailscale").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1") {
+            tailscale::start_tailscale_watcher();
+        }
         let hinst = GetModuleHandleW(std::ptr::null());
         let class_name = wide("MiniShellBar");
         let wc = WNDCLASSEXW {
