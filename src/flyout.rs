@@ -4,13 +4,14 @@ use crate::audio::{get_volume, set_volume, toggle_mute};
 use crate::notif::{clear_all_notifications, fetch_notifications, remove_notification, NotifItem};
 use crate::tailscale::{get_tailscale_snapshot, toggle_tailscale, TailscaleSnapshot};
 use crate::theme::*;
-use crate::tray::{get_tray_icons, notify_tray_click, TrayIcon};
+use crate::tray::{get_tray_icons, is_tray_pinned, notify_tray_click, toggle_tray_pin, TrayIcon};
 use crate::wifi::{connect_wifi, get_wifi_snapshot, prompt_and_connect_wifi, WifiSnapshot};
 use crate::win32::*;
 use std::cell::RefCell;
 use std::time::Instant;
 
 const TIMER_ANIM: usize = 7;
+const TIMER_TRAY_WATCH: usize = 8;
 const ANIM_MS: f32 = 165.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +61,7 @@ struct FlyoutState {
     target_y: i32,
     anim_offset: i32,
     bar_hwnd: HWND,
+    tray_keep_open: bool,
 }
 
 thread_local! {
@@ -317,9 +319,15 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     let label = if !item.tip.is_empty() { item.tip.as_str() } else { "Tray app" };
                     SelectObject(hdc, st.font_body);
                     SetTextColor(hdc, text_primary().colorref());
-                    let mut tr = RECT { left: s(st.dpi, 36), top, right: st.width - s(st.dpi, 10), bottom: top + row_h };
+                    let pinned = is_tray_pinned(&item.tip);
+                    let mut tr = RECT { left: s(st.dpi, 36), top, right: st.width - s(st.dpi, 54), bottom: top + row_h };
                     let lw = wide(label);
                     DrawTextW(hdc, lw.as_ptr(), -1, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    SetTextColor(hdc, if pinned { accent_color().colorref() } else { text_secondary().colorref() });
+                    let mut pr = RECT { left: st.width - s(st.dpi, 50), top, right: st.width - s(st.dpi, 8), bottom: top + row_h };
+                    let pw = wide(if pinned { "Pinned" } else { "Pin" });
+                    DrawTextW(hdc, pw.as_ptr(), -1, &mut pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
             }
         }
@@ -333,14 +341,20 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                 let mut r_msg = RECT { left: pad, top: pad, right: st.width - pad, bottom: net_bottom };
                 DrawTextW(hdc, msg.as_ptr(), -1, &mut r_msg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
-                // Header showing live link speed (Rx / Tx Mbps)
+                // Header showing LAN status and/or live Wi-Fi link speed (Rx / Tx Mbps)
                 let hdr_h = s(st.dpi, 28);
-                if !st.wifi.rx_mbps.is_empty() || !st.wifi.tx_mbps.is_empty() {
+                let hdr_text = if st.wifi.lan_connected {
+                    format!("LAN · {}  (Connected)", st.wifi.lan_name)
+                } else if !st.wifi.rx_mbps.is_empty() || !st.wifi.tx_mbps.is_empty() {
+                    format!("↓ {} Mbps   ↑ {} Mbps", st.wifi.rx_mbps, st.wifi.tx_mbps)
+                } else {
+                    String::new()
+                };
+                if !hdr_text.is_empty() {
                     SelectObject(hdc, st.font_body);
-                    SetTextColor(hdc, text_secondary().colorref());
-                    let spd = format!("↓ {} Mbps   ↑ {} Mbps", st.wifi.rx_mbps, st.wifi.tx_mbps);
+                    SetTextColor(hdc, if st.wifi.lan_connected { accent_color().colorref() } else { text_secondary().colorref() });
                     let mut r_hdr = RECT { left: s(st.dpi, 14), top: 1, right: st.width - s(st.dpi, 12), bottom: 1 + hdr_h };
-                    let hw = wide(&spd);
+                    let hw = wide(&hdr_text);
                     DrawTextW(hdc, hw.as_ptr(), -1, &mut r_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                     fill_solid(hdc, &RECT { left: 1, top: hdr_h, right: st.width - 1, bottom: hdr_h + 1 }, border_color());
                 }
@@ -484,7 +498,7 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     SelectObject(hdc, st.font_title);
                     SetTextColor(hdc, accent_color().colorref());
                     let header = if !n.app.is_empty() { &n.app } else { "Notification" };
-                    let mut r_app = RECT { left: pad, top: top + s(st.dpi, 6), right: st.width - s(st.dpi, 36), bottom: top + s(st.dpi, 24) };
+                    let mut r_app = RECT { left: pad, top: top + s(st.dpi, 4), right: st.width - s(st.dpi, 36), bottom: top + s(st.dpi, 28) };
                     let hw = wide(header);
                     DrawTextW(hdc, hw.as_ptr(), -1, &mut r_app, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -504,7 +518,7 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     } else {
                         n.body.clone()
                     };
-                    let mut r_body = RECT { left: pad, top: top + s(st.dpi, 25), right: st.width - pad, bottom: top + row_h - s(st.dpi, 6) };
+                    let mut r_body = RECT { left: pad, top: top + s(st.dpi, 27), right: st.width - pad, bottom: top + row_h - s(st.dpi, 4) };
                     let bw = wide(&line);
                     DrawTextW(hdc, bw.as_ptr(), -1, &mut r_body, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
@@ -633,7 +647,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
         WM_LBUTTONUP => {
             let x = loword(lparam) as i32;
             let y = hiword(lparam) as i32;
-            enum ClickAct { Lang(HWND, HKL), Tray(TrayIcon), Wifi(String, bool, f32), TailscaleToggle(bool), ClearNotifs, DismissNotif(u32), Power(i32) }
+            enum ClickAct { Lang(HWND, HKL, HWND), Tray(TrayIcon), TrayPin(String, HWND), Wifi(String, bool, f32), TailscaleToggle(bool), ClearNotifs, DismissNotif(u32), OpenNotif(u32, String, HWND), Power(i32) }
             let pick = FLYOUT_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let st = borrow.as_mut()?;
@@ -660,11 +674,17 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                     }
                     let start_y = 1 + hdr_h;
                     let row_h = s(st.dpi, 54);
-                    if y >= start_y && x >= st.width - s(st.dpi, 36) {
+                    if y >= start_y {
                         let idx = ((y - start_y) / row_h) as usize;
                         if idx < st.notifs.len() {
-                            let id = st.notifs.remove(idx).id;
-                            return Some(ClickAct::DismissNotif(id));
+                            if x >= st.width - s(st.dpi, 36) {
+                                let id = st.notifs.remove(idx).id;
+                                return Some(ClickAct::DismissNotif(id));
+                            } else {
+                                let n = st.notifs.remove(idx);
+                                let app = if !n.app.is_empty() { n.app } else { n.title };
+                                return Some(ClickAct::OpenNotif(n.id, app, st.bar_hwnd));
+                            }
                         }
                     }
                     return None;
@@ -674,13 +694,18 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                     let row_h = s(st.dpi, 40);
                     if y >= pad_y {
                         let idx = ((y - pad_y) / row_h) as usize;
-                        return st.langs.get(idx).map(|it| ClickAct::Lang(st.target_hwnd, it.hkl));
+                        return st.langs.get(idx).map(|it| ClickAct::Lang(st.target_hwnd, it.hkl, st.bar_hwnd));
                     }
                 } else if st.kind == FlyoutKind::Tray && !st.tray_icons.is_empty() {
                     let row_h = s(st.dpi, 34);
                     if y >= 1 {
                         let idx = ((y - 1) / row_h) as usize;
-                        return st.tray_icons.get(idx).map(|it| ClickAct::Tray(it.clone()));
+                        if let Some(it) = st.tray_icons.get(idx) {
+                            if x >= st.width - s(st.dpi, 54) {
+                                return Some(ClickAct::TrayPin(it.tip.clone(), st.bar_hwnd));
+                            }
+                            return Some(ClickAct::Tray(it.clone()));
+                        }
                     }
                 } else if st.kind == FlyoutKind::Wifi {
                     let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
@@ -701,13 +726,25 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
             });
             if let Some(act) = pick {
                 match act {
-                    ClickAct::Lang(target, hkl) => {
-                        if !target.is_null() {
+                    ClickAct::Lang(target, hkl, bar_hwnd) => {
+                        if !target.is_null() && IsWindow(target) != FALSE {
+                            SetForegroundWindow(target);
                             PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, hkl as LPARAM);
+                        }
+                        if !bar_hwnd.is_null() {
+                            PostMessageW(bar_hwnd, WM_TIMER, 1, 0);
                         }
                     }
                     ClickAct::Tray(item) => {
                         notify_tray_click(&item, false);
+                    }
+                    ClickAct::TrayPin(tip, bar_hwnd) => {
+                        toggle_tray_pin(&tip);
+                        if !bar_hwnd.is_null() {
+                            InvalidateRect(bar_hwnd, std::ptr::null(), FALSE);
+                        }
+                        InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        return 0;
                     }
                     ClickAct::Wifi(ssid, saved, dpi) => {
                         if saved {
@@ -730,6 +767,19 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         remove_notification(id);
                         InvalidateRect(hwnd, std::ptr::null(), FALSE);
                         return 0;
+                    }
+                    ClickAct::OpenNotif(id, app, bar_hwnd) => {
+                        remove_notification(id);
+                        let needle = app.to_lowercase();
+                        if !needle.is_empty() {
+                            let tasks = crate::tasks::enumerate_tasks(bar_hwnd);
+                            if let Some(t) = tasks.into_iter().find(|t| t.title.to_lowercase().contains(&needle)) {
+                                if IsIconic(t.hwnd) != FALSE {
+                                    ShowWindow(t.hwnd, SW_RESTORE);
+                                }
+                                SetForegroundWindow(t.hwnd);
+                            }
+                        }
                     }
                     ClickAct::Power(idx) => {
                         let run = |exe: &str, args: &str| {
@@ -768,13 +818,30 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                 None
             });
             if let Some(item) = pick {
+                FLYOUT_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.tray_keep_open = true;
+                    }
+                });
+                SetTimer(hwnd, TIMER_TRAY_WATCH, 80, None);
                 notify_tray_click(&item, true);
-                DestroyWindow(hwnd);
             }
             0
         }
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                let keep = FLYOUT_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if st.tray_keep_open {
+                            st.tray_keep_open = false;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if keep {
+                    return 0;
+                }
                 let kind = FLYOUT_STATE.with(|c| c.borrow().as_ref().map(|s| s.kind));
                 if let Some(k) = kind {
                     LAST_CLOSED.with(|c| *c.borrow_mut() = Some((k, Instant::now())));
@@ -784,6 +851,18 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
             0
         }
         WM_TIMER => {
+            if wparam == TIMER_TRAY_WATCH {
+                extern "system" {
+                    fn GetAsyncKeyState(v_key: i32) -> i16;
+                }
+                let lbtn = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+                let esc = (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
+                if lbtn || esc {
+                    KillTimer(hwnd, TIMER_TRAY_WATCH);
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
             if wparam == TIMER_ANIM {
                 let done = FLYOUT_STATE.with(|cell| {
                     if let Some(st) = cell.borrow().as_ref() {
@@ -1000,6 +1079,7 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
                 target_y: y,
                 anim_offset,
                 bar_hwnd,
+                tray_keep_open: false,
             });
         });
 

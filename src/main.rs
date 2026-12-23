@@ -27,7 +27,7 @@ use theme::*;
 use win32::*;
 
 const TIMER_REFRESH: usize = 1;
-const REFRESH_MS: UINT = 500;
+const REFRESH_MS: UINT = 150;
 const WS_COUNT: usize = 4;
 const HK_WS_BASE: i32 = 100;       // 100..103 -> switch to ws 1..4
 const HK_MOVE_BASE: i32 = 200;     // 200..203 -> move active window to ws 1..4
@@ -128,6 +128,7 @@ enum HitTarget {
     Workspace(usize),
     Task(usize),
     TaskClose(usize),
+    PinnedTray(usize),
     Chevron,
     Mic,
     Battery,
@@ -155,6 +156,7 @@ struct AppState {
     ws_rects: [RECT; WS_COUNT],
     start_rect: RECT,
     chevron_rect: RECT,
+    pinned_tray_rects: Vec<(RECT, tray::TrayIcon)>,
     mic_rect: RECT,
     bat_rect: RECT,
     wifi_rect: RECT,
@@ -656,10 +658,19 @@ impl AppState {
             self.mic_rect = RECT::default();
         }
         self.chevron_rect = RECT { left: gx - icon_w + self.s(4), top: 0, right: gx, bottom: self.height };
+        gx = self.chevron_rect.left;
+        self.pinned_tray_rects.clear();
+        let pinned = tray::get_pinned_tray_icons();
+        for item in pinned.into_iter().rev() {
+            let r = RECT { left: gx - icon_w + self.s(4), top: 0, right: gx, bottom: self.height };
+            gx = r.left;
+            self.pinned_tray_rects.push((r, item));
+        }
+        self.pinned_tray_rects.reverse();
 
         self.task_rects.clear();
         let avail_left = wx + self.s(6);
-        let avail_right = self.chevron_rect.left - self.s(6);
+        let avail_right = gx - self.s(6);
         let avail_w = (avail_right - avail_left).max(0);
         let count = self.tasks.len();
         if count > 0 && avail_w > 0 {
@@ -711,6 +722,11 @@ impl AppState {
         if pt_in_rect(&self.chevron_rect, x, y) {
             return HitTarget::Chevron;
         }
+        for (i, (r, _)) in self.pinned_tray_rects.iter().enumerate() {
+            if pt_in_rect(r, x, y) {
+                return HitTarget::PinnedTray(i);
+            }
+        }
         for (i, r) in self.task_rects.iter().enumerate() {
             if pt_in_rect(r, x, y) {
                 let bw = self.s(26);
@@ -737,6 +753,45 @@ impl AppState {
                 let row = self.bits.add((y * self.width) as usize);
                 for x in x0..x1 {
                     *row.add(x as usize) = px;
+                }
+            }
+        }
+    }
+
+    fn draw_dot(&mut self, cx: f32, cy: f32, radius: f32, color: Rgb) {
+        if self.bits.is_null() {
+            return;
+        }
+        let x0 = (cx - radius - 1.5).floor() as i32;
+        let x1 = (cx + radius + 1.5).ceil() as i32;
+        let y0 = (cy - radius - 1.5).floor() as i32;
+        let y1 = (cy + radius + 1.5).ceil() as i32;
+        let cr = color.r as f32;
+        let cg = color.g as f32;
+        let cb = color.b as f32;
+        unsafe {
+            for y in y0.max(0)..y1.min(self.height) {
+                let py = y as f32 + 0.5 - cy;
+                let row = self.bits.add((y * self.width) as usize);
+                for x in x0.max(0)..x1.min(self.width) {
+                    let px = x as f32 + 0.5 - cx;
+                    let d = (px * px + py * py).sqrt() - radius;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let dst = *row.add(x as usize);
+                    if cov >= 0.999 {
+                        *row.add(x as usize) = color.bgra();
+                    } else {
+                        let dr = ((dst >> 16) & 0xFF) as f32;
+                        let dg = ((dst >> 8) & 0xFF) as f32;
+                        let db = (dst & 0xFF) as f32;
+                        let r = (dr + (cr - dr) * cov).round() as u32;
+                        let g = (dg + (cg - dg) * cov).round() as u32;
+                        let b = (db + (cb - db) * cov).round() as u32;
+                        *row.add(x as usize) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    }
                 }
             }
         }
@@ -1158,10 +1213,18 @@ impl AppState {
                 }
             }
 
-            // Action Center icon (right of clock)
+            // Action Center icon (right of clock) + notification count badge
             SelectObject(self.mem_dc, self.font_icons);
             let mut ac_r = self.ac_rect;
             draw_glyph(self.mem_dc, &mut ac_r, "\u{E91C}", white);
+            let ncount = notif::fetch_notifications().len();
+            if ncount > 0 {
+                // Smooth anti-aliased round accent dot in top-right corner
+                let cx = ac_r.right as f32 - 7.5 * self.dpi;
+                let cy = ac_r.top as f32 + 8.5 * self.dpi;
+                let r = 2.6 * self.dpi;
+                self.draw_dot(cx, cy, r, accent_color());
+            }
 
             // Clock
             let mut dt_r = self.clock_rect;
@@ -1208,23 +1271,27 @@ impl AppState {
                 draw_glyph(self.mem_dc, &mut vr, active_glyph, white);
             }
 
-            // Wi-Fi (base dim E701 + active white signal bars, nudged up for optical center)
+            // Network icon: Ethernet/LAN glyph when LAN is connected, else Wi-Fi signal bars
             let mut wr = self.wifi_rect;
             wr.bottom -= self.s(3);
-            draw_glyph(self.mem_dc, &mut wr, "\u{E701}", dim);
             let wifi_snap = wifi::get_wifi_snapshot();
-            if let Some(conn) = wifi_snap.nets.iter().find(|n| n.connected) {
-                let pct: u32 = conn.signal.trim().trim_end_matches('%').parse().unwrap_or(100);
-                let active_glyph = if pct >= 75 {
-                    "\u{E701}"
-                } else if pct >= 50 {
-                    "\u{E874}"
-                } else if pct >= 25 {
-                    "\u{E873}"
-                } else {
-                    "\u{E872}"
-                };
-                draw_glyph(self.mem_dc, &mut wr, active_glyph, white);
+            if wifi_snap.lan_connected {
+                draw_glyph(self.mem_dc, &mut wr, "\u{E839}", white);
+            } else {
+                draw_glyph(self.mem_dc, &mut wr, "\u{E701}", dim);
+                if let Some(conn) = wifi_snap.nets.iter().find(|n| n.connected) {
+                    let pct: u32 = conn.signal.trim().trim_end_matches('%').parse().unwrap_or(100);
+                    let active_glyph = if pct >= 75 {
+                        "\u{E701}"
+                    } else if pct >= 50 {
+                        "\u{E874}"
+                    } else if pct >= 25 {
+                        "\u{E873}"
+                    } else {
+                        "\u{E872}"
+                    };
+                    draw_glyph(self.mem_dc, &mut wr, active_glyph, white);
+                }
             }
 
             // Battery (native charging glyph)
@@ -1253,6 +1320,20 @@ impl AppState {
             // Tray chevron v (opens downward since bar is anchored at top)
             let mut ch_r = self.chevron_rect;
             draw_glyph(self.mem_dc, &mut ch_r, if self.bottom { "\u{E70E}" } else { "\u{E70D}" }, white);
+
+            // Pinned tray icons (left of chevron)
+            let p_ico_sz = self.s(16);
+            for i in 0..self.pinned_tray_rects.len() {
+                let (r, icon) = (self.pinned_tray_rects[i].0, self.pinned_tray_rects[i].1.icon);
+                if self.hover == HitTarget::PinnedTray(i) {
+                    self.fill_rect(&r, item_hover());
+                }
+                if !icon.is_null() {
+                    let ix = r.left + (r.right - r.left - p_ico_sz) / 2;
+                    let iy = r.top + (r.bottom - r.top - p_ico_sz) / 2;
+                    DrawIconEx(self.mem_dc, ix, iy, icon, p_ico_sz, p_ico_sz, 0, std::ptr::null_mut(), DI_NORMAL);
+                }
+            }
 
             BitBlt(hdc, 0, 0, self.width, self.height, self.mem_dc, 0, 0, SRCCOPY);
         }
@@ -1647,8 +1728,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_INPUT if msg == touchpad::wm_input_msg() => {
             if let Some(g) = touchpad::handle_input(lparam) {
                 match g {
-                    touchpad::TouchGesture::ThreeUp | touchpad::TouchGesture::ThreeDown => {
+                    touchpad::TouchGesture::ThreeUp => {
                         STATE.with(|c| { if let Some(st) = c.borrow_mut().as_mut() { st.toggle_show_desktop(); } });
+                    }
+                    touchpad::TouchGesture::ThreeDown => {
+                        let fg = GetForegroundWindow();
+                        if !fg.is_null() && fg != hwnd && IsIconic(fg) == FALSE {
+                            ShowWindow(fg, SW_MINIMIZE);
+                        }
                     }
                     touchpad::TouchGesture::ThreeLeft => {
                         STATE.with(|c| { if let Some(st) = c.borrow_mut().as_mut() { st.focus_relative_tab(-1); } });
@@ -1868,6 +1955,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             if let Some((target, target_hwnd, was_active)) = action {
                 match target {
                     HitTarget::Start => open_mini_spotlight(),
+                    HitTarget::PinnedTray(i) => {
+                        let item = STATE.with(|c| {
+                            c.borrow().as_ref().and_then(|st| st.pinned_tray_rects.get(i).map(|(_, it)| it.clone()))
+                        });
+                        if let Some(it) = item {
+                            tray::notify_tray_click(&it, false);
+                        }
+                    }
                     HitTarget::Chevron => {
                         let info = STATE.with(|c| {
                             c.borrow().as_ref().map(|st| (st.chevron_rect.right, st.height, st.bottom, st.dpi))
@@ -2093,6 +2188,7 @@ fn main() {
             ws_rects: [RECT::default(); WS_COUNT],
             start_rect: RECT::default(),
             chevron_rect: RECT::default(),
+            pinned_tray_rects: Vec::new(),
             mic_rect: RECT::default(),
             bat_rect: RECT::default(),
             wifi_rect: RECT::default(),

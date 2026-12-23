@@ -57,6 +57,74 @@ thread_local! {
     static TRAY_HWND: RefCell<HWND> = const { RefCell::new(std::ptr::null_mut()) };
 }
 
+fn pinned_key(tip: &str) -> String {
+    let base = tip.split('·').next().unwrap_or(tip).split(" - ").next().unwrap_or(tip);
+    base.trim().to_lowercase()
+}
+
+fn pinned_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE").map(|p| {
+        std::path::PathBuf::from(p).join(".config").join("minishell").join("pinned_tray.txt")
+    })
+}
+
+fn load_pinned_keys() -> Vec<String> {
+    let Some(path) = pinned_file() else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn save_pinned_keys(keys: &[String]) {
+    if let Some(path) = pinned_file() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, keys.join("\n"));
+    }
+}
+
+pub fn is_tray_pinned(tip: &str) -> bool {
+    let k = pinned_key(tip);
+    if k.is_empty() {
+        return false;
+    }
+    load_pinned_keys().iter().any(|x| x == &k)
+}
+
+pub fn toggle_tray_pin(tip: &str) {
+    let k = pinned_key(tip);
+    if k.is_empty() {
+        return;
+    }
+    let mut keys = load_pinned_keys();
+    if let Some(pos) = keys.iter().position(|x| x == &k) {
+        keys.remove(pos);
+    } else {
+        keys.push(k);
+    }
+    save_pinned_keys(&keys);
+}
+
+pub fn get_pinned_tray_icons() -> Vec<TrayIcon> {
+    let keys = load_pinned_keys();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    get_tray_icons()
+        .into_iter()
+        .filter(|it| {
+            let k = pinned_key(&it.tip);
+            !k.is_empty() && keys.iter().any(|p| p == &k)
+        })
+        .collect()
+}
+
 pub fn get_tray_icons() -> Vec<TrayIcon> {
     TRAY_ICONS.with(|c| {
         let mut icons = c.borrow_mut();

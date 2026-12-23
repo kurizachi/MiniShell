@@ -22,6 +22,8 @@ pub struct WifiSnapshot {
     pub nets: Vec<WifiNet>,
     pub rx_mbps: String,
     pub tx_mbps: String,
+    pub lan_connected: bool,
+    pub lan_name: String,
 }
 
 static CACHE: OnceLock<Mutex<WifiSnapshot>> = OnceLock::new();
@@ -378,5 +380,29 @@ fn scan_wifi_blocking() -> WifiSnapshot {
 
     // Order: connected first, then saved, then others alphabetically
     nets.sort_by_key(|n| (!n.connected, !n.saved, n.ssid.to_lowercase()));
-    WifiSnapshot { nets, rx_mbps, tx_mbps }
+    let (lan_connected, lan_name) = detect_lan();
+    WifiSnapshot { nets, rx_mbps, tx_mbps, lan_connected, lan_name }
+}
+
+fn detect_lan() -> (bool, String) {
+    let out = match Command::new("netsh")
+        .args(["interface", "show", "interface"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return (false, String::new()),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 && cols[1].eq_ignore_ascii_case("Connected") && cols[2].eq_ignore_ascii_case("Dedicated") {
+            let name = cols[3..].join(" ");
+            let low = name.to_lowercase();
+            if !low.contains("wi-fi") && !low.contains("wifi") && !low.contains("tailscale") && !low.contains("bluetooth") {
+                return (true, name);
+            }
+        }
+    }
+    (false, String::new())
 }
