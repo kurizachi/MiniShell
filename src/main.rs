@@ -1,4 +1,4 @@
-//! MiniShell — lightweight native Win32 taskbar/shell prototype in zero-dependency Rust.
+﻿//! MiniShell â€” lightweight native Win32 taskbar/shell prototype in zero-dependency Rust.
 //! Runs alongside explorer.exe by default (top bar); pass `--bottom` to anchor at the bottom.
 
 #![windows_subsystem = "windows"]
@@ -134,6 +134,8 @@ enum HitTarget {
     Mic,
     Battery,
     Wifi,
+    Bluetooth,
+    Nfc,
     Volume,
     Lang,
     Clock,
@@ -161,6 +163,9 @@ struct AppState {
     mic_rect: RECT,
     bat_rect: RECT,
     wifi_rect: RECT,
+    bt_rect: RECT,
+    nfc_rect: RECT,
+    nfc_active: bool,
     vol_rect: RECT,
     lang_rect: RECT,
     clock_rect: RECT,
@@ -178,6 +183,7 @@ struct AppState {
     font_small: HFONT,
     font_icons: HFONT,
     font_bat: HFONT,
+    font_chev: HFONT,
     mem_dc: HDC,
     mem_bmp: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -230,7 +236,12 @@ impl AppState {
                 CLEARTYPE_QUALITY, DEFAULT_PITCH, mdl2.as_ptr(),
             );
             self.font_bat = CreateFontW(
-                -self.s(16), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                -self.s(26), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH, mdl2.as_ptr(),
+            );
+            self.font_chev = CreateFontW(
+                -self.s(11), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY, DEFAULT_PITCH, mdl2.as_ptr(),
             );
@@ -603,7 +614,7 @@ impl AppState {
 
     fn layout(&mut self) {
         let pad_x = 0; // Flush to the very left edge
-        let pad_y = 0; // Full-height hit areas — zero dead zones above/below buttons
+        let pad_y = 0; // Full-height hit areas â€” zero dead zones above/below buttons
         let start_w = self.s(40);
         let ws_w = self.s(28);
 
@@ -650,8 +661,12 @@ impl AppState {
         gx -= icon_w;
         self.wifi_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
         gx -= icon_w;
-        self.bat_rect = RECT { left: gx - self.s(34), top: 0, right: gx, bottom: self.height };
-        gx -= self.s(34);
+        self.bt_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
+        gx -= icon_w;
+        self.nfc_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
+        gx -= icon_w;
+        self.bat_rect = RECT { left: gx - self.s(32), top: 0, right: gx, bottom: self.height };
+        gx -= self.s(32);
         if self.mic_in_use {
             self.mic_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
             gx -= icon_w;
@@ -714,6 +729,12 @@ impl AppState {
         if pt_in_rect(&self.wifi_rect, x, y) {
             return HitTarget::Wifi;
         }
+        if pt_in_rect(&self.bt_rect, x, y) {
+            return HitTarget::Bluetooth;
+        }
+        if pt_in_rect(&self.nfc_rect, x, y) {
+            return HitTarget::Nfc;
+        }
         if pt_in_rect(&self.bat_rect, x, y) {
             return HitTarget::Battery;
         }
@@ -731,8 +752,16 @@ impl AppState {
         for (i, r) in self.task_rects.iter().enumerate() {
             if pt_in_rect(r, x, y) {
                 let bw = self.s(26);
-                if (r.right - r.left) >= self.s(80) && x >= r.right - bw {
-                    return HitTarget::TaskClose(i);
+                if (r.right - r.left) >= self.s(80) {
+                    let close_left = r.right - bw;
+                    let cx = (close_left + r.right) / 2;
+                    let cy = (r.top + r.bottom) / 2;
+                    let rad = self.s(14) / 2;
+                    let dx = x - cx;
+                    let dy = y - cy;
+                    if dx * dx + dy * dy <= rad * rad {
+                        return HitTarget::TaskClose(i);
+                    }
                 }
                 return HitTarget::Task(i);
             }
@@ -989,7 +1018,7 @@ impl AppState {
         let r_btn = 0.0f32;
         let _ = self.chevron_rect;
 
-        // Start button (clean flat Win10 perspective logo — matching tab item_bg() fill)
+        // Start button (clean flat Win10 perspective logo â€” matching tab item_bg() fill)
         let sr = self.start_rect;
         let start_bg = if self.hover == HitTarget::Start { item_hover() } else { item_bg() };
         self.fill_rounded_rect(&sr, r_btn, start_bg);
@@ -1060,7 +1089,7 @@ impl AppState {
                 self.fill_rounded_rect(&ind, 1.0, if active { accent_color() } else { accent_soft() });
             }
         }
-        // Floating dragged tab background (flat style matching the rest of the bar — no harsh border)
+        // Floating dragged tab background (flat style matching the rest of the bar â€” no harsh border)
         if let Some(di) = dragged {
             if di < count {
                 let base = self.task_rects[di];
@@ -1168,8 +1197,8 @@ impl AppState {
                 if show_close {
                     let close_r = RECT { left: r.right - bw, top: r.top, right: r.right, bottom: r.bottom };
                     if self.hover == HitTarget::TaskClose(i) {
-                        // Draw small circular close highlight centered on the ×
-                        let dia = self.s(18);
+                        // Draw small circular close highlight centered on the Ã—
+                        let dia = self.s(14);
                         let cx = (close_r.left + close_r.right) / 2;
                         let cy = (close_r.top + close_r.bottom) / 2;
                         let circle_r = RECT {
@@ -1189,7 +1218,7 @@ impl AppState {
             }
 
             // Right tray (layered native Windows Segoe MDL2 Assets glyphs, matching stock taskbar):
-            // ^  [Battery]  [Wi-Fi]  [Volume]  ENG  5:18 PM  [ActionCenter]  ×
+            // ^  [Battery]  [Wi-Fi]  [Volume]  ENG  5:18 PM  [ActionCenter]  Ã—
             let white = Rgb::new(255, 255, 255).colorref();
             let dim = Rgb::new(112, 100, 110).colorref();
             let draw_glyph = |dc: HDC, r: &mut RECT, ch: &str, col: COLORREF| {
@@ -1204,6 +1233,8 @@ impl AppState {
                 (HitTarget::Mic, self.mic_rect),
                 (HitTarget::Battery, self.bat_rect),
                 (HitTarget::Wifi, self.wifi_rect),
+                (HitTarget::Bluetooth, self.bt_rect),
+                (HitTarget::Nfc, self.nfc_rect),
                 (HitTarget::Volume, self.vol_rect),
                 (HitTarget::Lang, self.lang_rect),
                 (HitTarget::Clock, self.clock_rect),
@@ -1272,6 +1303,16 @@ impl AppState {
                 draw_glyph(self.mem_dc, &mut vr, active_glyph, white);
             }
 
+            // Bluetooth icon (white when ON, dim when OFF)
+            let mut btr = self.bt_rect;
+            let bt_snap = bluetooth::get_bluetooth_snapshot();
+            draw_glyph(self.mem_dc, &mut btr, "\u{E702}", if bt_snap.on { white } else { dim });
+
+            // NFC Drop toggle icon (accent when active, dim when idle)
+            let mut nfcr = self.nfc_rect;
+            let nfc_col = if self.nfc_active { Rgb::new(10, 132, 255).colorref() } else { dim };
+            draw_glyph(self.mem_dc, &mut nfcr, "\u{E72D}", nfc_col);
+
             // Network icon: Ethernet/LAN glyph when LAN is connected, else Wi-Fi signal bars
             let mut wr = self.wifi_rect;
             wr.bottom -= self.s(3);
@@ -1309,6 +1350,7 @@ impl AppState {
             };
             SelectObject(self.mem_dc, self.font_bat);
             let mut br = self.bat_rect;
+            br.bottom -= self.s(2);
             draw_glyph(self.mem_dc, &mut br, bat_ch, white);
             SelectObject(self.mem_dc, self.font_icons);
 
@@ -1318,9 +1360,12 @@ impl AppState {
                 draw_glyph(self.mem_dc, &mut mr, "\u{E720}", white);
             }
 
-            // Tray chevron v (opens downward since bar is anchored at top)
+            // Tray chevron v (smaller font_chev, opens downward since bar is anchored at top)
+            SelectObject(self.mem_dc, self.font_chev);
             let mut ch_r = self.chevron_rect;
+            ch_r.top += self.s(1);
             draw_glyph(self.mem_dc, &mut ch_r, if self.bottom { "\u{E70E}" } else { "\u{E70D}" }, white);
+            SelectObject(self.mem_dc, self.font_icons);
 
             // Pinned tray icons (left of chevron)
             let p_ico_sz = self.s(16);
@@ -1365,6 +1410,9 @@ impl AppState {
             }
             if !self.font_bat.is_null() {
                 DeleteObject(self.font_bat);
+            }
+            if !self.font_chev.is_null() {
+                DeleteObject(self.font_chev);
             }
         }
     }
@@ -1535,7 +1583,7 @@ fn resolve_spotlight_exe() -> Option<String> {
 }
 
 fn open_mini_spotlight() {
-    // Direct registered message — zero synthetic Alt+Space, zero system menu conflicts.
+    // Direct registered message â€” zero synthetic Alt+Space, zero system menu conflicts.
     static MSG_ID: std::sync::OnceLock<UINT> = std::sync::OnceLock::new();
     let msg = *MSG_ID.get_or_init(|| unsafe {
         RegisterWindowMessageW(wide("MiniSpotlightToggle").as_ptr())
@@ -1909,6 +1957,93 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                         toggle_flyout(FlyoutKind::Power, ar, anchor_y, bottom, dpi, hwnd);
                     }
                 }
+                HitTarget::Nfc => {
+                    use std::os::windows::process::CommandExt;
+                    let fm = resolve_file_manager();
+                    if !fm.eq_ignore_ascii_case("explorer.exe") {
+                        let _ = std::process::Command::new(&fm)
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                    } else {
+                        #[repr(C)]
+                        struct OPENFILENAMEW {
+                            l_struct_size: u32,
+                            hwnd_owner: HWND,
+                            h_instance: *mut c_void,
+                            lpstr_filter: *const u16,
+                            lpstr_custom_filter: *mut u16,
+                            n_max_cust_filter: u32,
+                            n_filter_index: u32,
+                            lpstr_file: *mut u16,
+                            n_max_file: u32,
+                            lpstr_file_title: *mut u16,
+                            n_max_file_title: u32,
+                            lpstr_initial_dir: *const u16,
+                            lpstr_title: *const u16,
+                            flags: u32,
+                            n_file_offset: u16,
+                            n_file_extension: u16,
+                            lpstr_def_ext: *const u16,
+                            l_cust_data: isize,
+                            lpfn_hook: *const c_void,
+                            lp_template_name: *const u16,
+                            pv_reserved: *mut c_void,
+                            dw_reserved: u32,
+                            flags_ex: u32,
+                        }
+                        #[link(name = "comdlg32")]
+                        extern "system" {
+                            fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+                        }
+                        let mut buf = vec![0u16; 1024];
+                        let filter: Vec<u16> = "All Files\0*.*\0\0".encode_utf16().collect();
+                        let title: Vec<u16> = "Send file via NFC Drop\0".encode_utf16().collect();
+                        let mut ofn = OPENFILENAMEW {
+                            l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
+                            hwnd_owner: hwnd,
+                            h_instance: std::ptr::null_mut(),
+                            lpstr_filter: filter.as_ptr(),
+                            lpstr_custom_filter: std::ptr::null_mut(),
+                            n_max_cust_filter: 0,
+                            n_filter_index: 1,
+                            lpstr_file: buf.as_mut_ptr(),
+                            n_max_file: buf.len() as u32,
+                            lpstr_file_title: std::ptr::null_mut(),
+                            n_max_file_title: 0,
+                            lpstr_initial_dir: std::ptr::null(),
+                            lpstr_title: title.as_ptr(),
+                            flags: 0x0000_0800 | 0x0000_1000 | 0x0008_0000,
+                            n_file_offset: 0,
+                            n_file_extension: 0,
+                            lpstr_def_ext: std::ptr::null(),
+                            l_cust_data: 0,
+                            lpfn_hook: std::ptr::null(),
+                            lp_template_name: std::ptr::null(),
+                            pv_reserved: std::ptr::null_mut(),
+                            dw_reserved: 0,
+                            flags_ex: 0,
+                        };
+                        if GetOpenFileNameW(&mut ofn) != 0 {
+                            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                            let picked = String::from_utf16_lossy(&buf[..end]);
+                            let cli = r"C:\Users\kurizachi\.gemini\antigravity\scratch\ntag5-cli\target\release\ntag5-cli.exe";
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/IM", "ntag5-cli.exe"])
+                                .creation_flags(0x0800_0000)
+                                .output();
+                            let _ = std::process::Command::new(cli)
+                                .args(["share", &picked, "180"])
+                                .creation_flags(0x0800_0000)
+                                .spawn();
+                            STATE.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut() {
+                                    st.nfc_active = true;
+                                }
+                            });
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                }
                 HitTarget::Volume => {
                     let muted = audio::toggle_mute();
                     let (pct, dpi) = STATE.with(|c| {
@@ -1983,6 +2118,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             toggle_flyout(FlyoutKind::Battery, ar, anchor_y, bottom, dpi, hwnd);
                         }
                     }
+                    HitTarget::Bluetooth => {
+                        let info = STATE.with(|c| {
+                            c.borrow().as_ref().map(|st| (st.bt_rect.right, st.height, st.bottom, st.dpi))
+                        });
+                        if let Some((ar, h, bottom, dpi)) = info {
+                            let anchor_y = if bottom { GetSystemMetrics(SM_CYSCREEN) - h } else { h };
+                            toggle_flyout(FlyoutKind::Bluetooth, ar, anchor_y, bottom, dpi, hwnd);
+                        }
+                    }
+                    HitTarget::Nfc => {
+                        use std::os::windows::process::CommandExt;
+                        let cli = r"C:\Users\kurizachi\.gemini\antigravity\scratch\ntag5-cli\target\release\ntag5-cli.exe";
+                        let mut active = false;
+                        STATE.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                st.nfc_active = !st.nfc_active;
+                                active = st.nfc_active;
+                            }
+                        });
+                        if active {
+                            let _ = std::process::Command::new(cli)
+                                .args(["drop", "300"])
+                                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                                .spawn();
+                        } else {
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/IM", "ntag5-cli.exe"])
+                                .creation_flags(0x0800_0000)
+                                .spawn();
+                        }
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                     HitTarget::Wifi => {
                         let info = STATE.with(|c| {
                             c.borrow().as_ref().map(|st| (st.wifi_rect.right, st.height, st.bottom, st.dpi))
@@ -1992,7 +2159,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             toggle_flyout(FlyoutKind::Wifi, ar, anchor_y, bottom, dpi, hwnd);
                         }
                     }
-                    HitTarget::Volume => {
+                HitTarget::Volume => {
                         let info = STATE.with(|c| {
                             c.borrow().as_ref().map(|st| (st.vol_rect.right, st.height, st.bottom, st.dpi))
                         });
@@ -2194,6 +2361,9 @@ fn main() {
             mic_rect: RECT::default(),
             bat_rect: RECT::default(),
             wifi_rect: RECT::default(),
+            bt_rect: RECT::default(),
+            nfc_rect: RECT::default(),
+            nfc_active: false,
             vol_rect: RECT::default(),
             lang_rect: RECT::default(),
             clock_rect: RECT::default(),
@@ -2211,6 +2381,7 @@ fn main() {
             font_small: std::ptr::null_mut(),
             font_icons: std::ptr::null_mut(),
             font_bat: std::ptr::null_mut(),
+            font_chev: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             mem_bmp: std::ptr::null_mut(),
             old_bmp: std::ptr::null_mut(),

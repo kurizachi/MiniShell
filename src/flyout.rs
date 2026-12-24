@@ -1,7 +1,7 @@
 //! Lightweight native Win32 popup flyouts for MiniShell (Battery, Calendar, Language, Tray, Notifications).
 
-use crate::audio::{get_volume, set_volume, toggle_mute};
-use crate::bluetooth::{get_bluetooth_snapshot, toggle_bluetooth, BluetoothSnapshot};
+use crate::audio::{get_volume, list_audio_sessions, set_session_volume, set_volume, toggle_mute, AudioSession};
+use crate::bluetooth::{get_bluetooth_snapshot, pair_bt_device, start_scan, toggle_bluetooth, toggle_bt_device, BluetoothSnapshot};
 use crate::notif::{clear_all_notifications, fetch_notifications, remove_notification, NotifItem};
 use crate::tailscale::{get_tailscale_snapshot, toggle_tailscale, TailscaleSnapshot};
 use crate::theme::*;
@@ -13,6 +13,7 @@ use std::time::Instant;
 
 const TIMER_ANIM: usize = 7;
 const TIMER_TRAY_WATCH: usize = 8;
+const TIMER_BT_SCAN: usize = 9;
 const ANIM_MS: f32 = 165.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,6 +58,8 @@ struct FlyoutState {
     vol_pct: u8,
     vol_muted: bool,
     vol_dragging: bool,
+    sessions: Vec<AudioSession>,
+    session_drag: Option<usize>,
     update_pending: bool,
     hover_idx: i32,
     anim_start: Instant,
@@ -219,6 +222,35 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
             if fw > 0 {
                 fill_solid(hdc, &RECT { left: pad, top: bar_top, right: pad + fw, bottom: bar_top + bar_h }, accent_color());
             }
+
+            // Per-app audio sessions
+            if !st.sessions.is_empty() {
+                let div_y = s(st.dpi, 84);
+                fill_solid(hdc, &RECT { left: 1, top: div_y, right: st.width - 1, bottom: div_y + 1 }, border_color());
+                let s_row_h = s(st.dpi, 42);
+                let s_bar_h = s(st.dpi, 6);
+                for (i, sess) in st.sessions.iter().take(6).enumerate() {
+                    let top = div_y + 4 + i as i32 * s_row_h;
+                    SelectObject(hdc, st.font_body);
+                    SetTextColor(hdc, if sess.muted { text_secondary().colorref() } else { text_primary().colorref() });
+                    let mut rn = RECT { left: pad, top, right: st.width - pad - s(st.dpi, 40), bottom: top + s(st.dpi, 20) };
+                    let nw = wide(&sess.name);
+                    DrawTextW(hdc, nw.as_ptr(), -1, &mut rn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    SetTextColor(hdc, text_secondary().colorref());
+                    let mut rp = RECT { left: st.width - pad - s(st.dpi, 38), top, right: st.width - pad, bottom: top + s(st.dpi, 20) };
+                    let pw = wide(&format!("{}%", if sess.muted { 0 } else { sess.vol_pct }));
+                    DrawTextW(hdc, pw.as_ptr(), -1, &mut rp, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+                    let sb_top = top + s(st.dpi, 24);
+                    fill_solid(hdc, &RECT { left: pad, top: sb_top, right: pad + bar_w, bottom: sb_top + s_bar_h }, item_bg());
+                    let spct = if sess.muted { 0 } else { sess.vol_pct };
+                    let sfw = ((bar_w as f32) * (spct as f32 / 100.0)).round() as i32;
+                    if sfw > 0 {
+                        fill_solid(hdc, &RECT { left: pad, top: sb_top, right: pad + sfw, bottom: sb_top + s_bar_h }, accent_color());
+                    }
+                }
+            }
         }
         FlyoutKind::Calendar => {
             let mut lt = SYSTEMTIME::default();
@@ -336,8 +368,7 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
         }
         FlyoutKind::Wifi => {
             let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
-            let bt_h = if st.bluetooth.available { s(st.dpi, 38) } else { 0 };
-            let net_bottom = st.height - 1 - ts_h - bt_h;
+            let net_bottom = st.height - 1 - ts_h;
             if st.wifi.nets.is_empty() {
                 SelectObject(hdc, st.font_body);
                 SetTextColor(hdc, text_secondary().colorref());
@@ -388,30 +419,8 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     DrawTextW(hdc, sgw.as_ptr(), -1, &mut r_sig, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
-            if st.bluetooth.available {
-                let bt_top = net_bottom;
-                let bt_bot = net_bottom + bt_h;
-                fill_solid(hdc, &RECT { left: 1, top: bt_top, right: st.width - 1, bottom: bt_top + 1 }, border_color());
-                let rc = RECT { left: 1, top: bt_top + 1, right: st.width - 1, bottom: bt_bot };
-                if st.hover_idx == 101 {
-                    fill_solid(hdc, &rc, item_hover());
-                } else if st.bluetooth.on {
-                    fill_solid(hdc, &rc, item_active());
-                    fill_solid(hdc, &RECT { left: 1, top: bt_top + 1, right: 4, bottom: bt_bot }, accent_color());
-                }
-                SelectObject(hdc, st.font_body);
-                SetTextColor(hdc, if st.bluetooth.on { accent_color().colorref() } else { text_primary().colorref() });
-                let mut r_lbl = RECT { left: s(st.dpi, 14), top: bt_top + 1, right: st.width - s(st.dpi, 58), bottom: bt_bot };
-                let lw = wide(if st.bluetooth.on { "Bluetooth  ›" } else { "Bluetooth (Off)" });
-                DrawTextW(hdc, lw.as_ptr(), -1, &mut r_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-                SetTextColor(hdc, if st.bluetooth.on { accent_color().colorref() } else { text_secondary().colorref() });
-                let stxt = wide(if st.bluetooth.on { "ON" } else { "OFF" });
-                let mut r_st = RECT { left: st.width - s(st.dpi, 56), top: bt_top + 1, right: st.width - s(st.dpi, 10), bottom: bt_bot };
-                DrawTextW(hdc, stxt.as_ptr(), -1, &mut r_st, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
             if st.tailscale.installed {
-                let ts_top = net_bottom + bt_h;
+                let ts_top = net_bottom;
                 fill_solid(hdc, &RECT { left: 1, top: ts_top, right: st.width - 1, bottom: ts_top + 1 }, border_color());
                 let rc = RECT { left: 1, top: ts_top + 1, right: st.width - 1, bottom: st.height - 1 };
                 if st.hover_idx == 100 {
@@ -478,7 +487,7 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
                     DrawTextW(hdc, nw.as_ptr(), -1, &mut r_name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     SetTextColor(hdc, text_secondary().colorref());
                     let mut r_st = RECT { left: st.width - s(st.dpi, 76), top, right: st.width - s(st.dpi, 10), bottom: top + row_h };
-                    let sw = wide(if d.connected { "Connected" } else { "Paired" });
+                    let sw = wide(if d.connected { "Connected" } else if d.paired { "Paired" } else { "Pair" });
                     DrawTextW(hdc, sw.as_ptr(), -1, &mut r_st, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
             }
@@ -487,7 +496,7 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
             SelectObject(hdc, st.font_body);
             SetTextColor(hdc, text_secondary().colorref());
             let mut r_ftr = RECT { left: 1, top: body_bot + 1, right: st.width - 1, bottom: st.height - 1 };
-            let fw = wide("Bluetooth settings…");
+            let fw = wide(if st.bluetooth.scanning { "Scanning…" } else { "Scan for devices…" });
             DrawTextW(hdc, fw.as_ptr(), -1, &mut r_ftr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         FlyoutKind::Volume => {
@@ -523,6 +532,35 @@ unsafe fn paint_flyout(hdc: HDC, st: &FlyoutState) {
             let fw = ((bar_w as f32) * (shown_pct as f32 / 100.0)).round() as i32;
             if fw > 0 {
                 fill_solid(hdc, &RECT { left: pad, top: bar_top, right: pad + fw, bottom: bar_top + bar_h }, accent_color());
+            }
+
+            // Per-app audio sessions
+            if !st.sessions.is_empty() {
+                let div_y = s(st.dpi, 84);
+                fill_solid(hdc, &RECT { left: 1, top: div_y, right: st.width - 1, bottom: div_y + 1 }, border_color());
+                let s_row_h = s(st.dpi, 42);
+                let s_bar_h = s(st.dpi, 6);
+                for (i, sess) in st.sessions.iter().take(6).enumerate() {
+                    let top = div_y + 4 + i as i32 * s_row_h;
+                    SelectObject(hdc, st.font_body);
+                    SetTextColor(hdc, if sess.muted { text_secondary().colorref() } else { text_primary().colorref() });
+                    let mut rn = RECT { left: pad, top, right: st.width - pad - s(st.dpi, 40), bottom: top + s(st.dpi, 20) };
+                    let nw = wide(&sess.name);
+                    DrawTextW(hdc, nw.as_ptr(), -1, &mut rn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    SetTextColor(hdc, text_secondary().colorref());
+                    let mut rp = RECT { left: st.width - pad - s(st.dpi, 38), top, right: st.width - pad, bottom: top + s(st.dpi, 20) };
+                    let pw = wide(&format!("{}%", if sess.muted { 0 } else { sess.vol_pct }));
+                    DrawTextW(hdc, pw.as_ptr(), -1, &mut rp, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+                    let sb_top = top + s(st.dpi, 24);
+                    fill_solid(hdc, &RECT { left: pad, top: sb_top, right: pad + bar_w, bottom: sb_top + s_bar_h }, item_bg());
+                    let spct = if sess.muted { 0 } else { sess.vol_pct };
+                    let sfw = ((bar_w as f32) * (spct as f32 / 100.0)).round() as i32;
+                    if sfw > 0 {
+                        fill_solid(hdc, &RECT { left: pad, top: sb_top, right: pad + sfw, bottom: sb_top + s_bar_h }, accent_color());
+                    }
+                }
             }
         }
         FlyoutKind::Power => {
@@ -613,7 +651,27 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
             let hdc = BeginPaint(hwnd, &mut ps);
             FLYOUT_STATE.with(|cell| {
                 if let Some(st) = cell.borrow().as_ref() {
-                    paint_flyout(hdc, st);
+                    extern "system" {
+                        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+                    }
+                    let mem_dc = CreateCompatibleDC(hdc);
+                    let mem_bmp = CreateCompatibleBitmap(hdc, st.width, st.height);
+                    if !mem_dc.is_null() && !mem_bmp.is_null() {
+                        let old_bmp = SelectObject(mem_dc, mem_bmp as HGDIOBJ);
+                        paint_flyout(mem_dc, st);
+                        BitBlt(hdc, 0, 0, st.width, st.height, mem_dc, 0, 0, SRCCOPY);
+                        SelectObject(mem_dc, old_bmp);
+                        DeleteObject(mem_bmp as HGDIOBJ);
+                        DeleteDC(mem_dc);
+                    } else {
+                        if !mem_bmp.is_null() {
+                            DeleteObject(mem_bmp as HGDIOBJ);
+                        }
+                        if !mem_dc.is_null() {
+                            DeleteDC(mem_dc);
+                        }
+                        paint_flyout(hdc, st);
+                    }
                 }
             });
             EndPaint(hwnd, &ps);
@@ -638,8 +696,27 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                             st.vol_pct = pct;
                             st.vol_muted = false;
                             st.vol_dragging = true;
+                            SetCapture(hwnd);
                             set_volume(pct);
                             return true;
+                        }
+                        if !st.sessions.is_empty() {
+                            let div_y = s(st.dpi, 84);
+                            let s_row_h = s(st.dpi, 42);
+                            if y >= div_y + 4 {
+                                let idx = ((y - (div_y + 4)) / s_row_h) as usize;
+                                if idx < st.sessions.len().min(6) {
+                                    let bar_w = (st.width - pad * 2).max(1);
+                                    let pct = (((x - pad) as f32 / bar_w as f32) * 100.0).clamp(0.0, 100.0).round() as u8;
+                                    let pid = st.sessions[idx].pid;
+                                    st.sessions[idx].vol_pct = pct;
+                                    st.sessions[idx].muted = false;
+                                    st.session_drag = Some(idx);
+                                    SetCapture(hwnd);
+                                    set_session_volume(pid, pct);
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
@@ -655,6 +732,22 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
             let y = hiword(lparam) as i32;
             let changed = FLYOUT_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
+                    if st.kind == FlyoutKind::Volume && st.session_drag.is_some() {
+                        let idx = st.session_drag.unwrap();
+                        if idx < st.sessions.len() {
+                            let pad = s(st.dpi, 14);
+                            let bar_w = (st.width - pad * 2).max(1);
+                            let pct = (((x - pad) as f32 / bar_w as f32) * 100.0).clamp(0.0, 100.0).round() as u8;
+                            if pct != st.sessions[idx].vol_pct {
+                                let pid = st.sessions[idx].pid;
+                                st.sessions[idx].vol_pct = pct;
+                                st.sessions[idx].muted = false;
+                                set_session_volume(pid, pct);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                     if st.kind == FlyoutKind::Volume && st.vol_dragging {
                         let pad = s(st.dpi, 14);
                         let bar_w = (st.width - pad * 2).max(1);
@@ -692,12 +785,9 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         }
                     } else if st.kind == FlyoutKind::Wifi {
                         let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
-                        let bt_h = if st.bluetooth.available { s(st.dpi, 38) } else { 0 };
-                        let net_bottom = st.height - 1 - ts_h - bt_h;
-                        if st.tailscale.installed && y >= net_bottom + bt_h && y < st.height - 1 {
+                        let net_bottom = st.height - 1 - ts_h;
+                        if st.tailscale.installed && y >= net_bottom && y < st.height - 1 {
                             100
-                        } else if st.bluetooth.available && y >= net_bottom && y < net_bottom + bt_h {
-                            101
                         } else if !st.wifi.nets.is_empty() {
                             let start_y = 1 + s(st.dpi, 28);
                             let row_h = s(st.dpi, 34);
@@ -728,12 +818,14 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
         WM_LBUTTONUP => {
             let x = loword(lparam) as i32;
             let y = hiword(lparam) as i32;
-            enum ClickAct { Lang(HWND, HKL, HWND), Tray(TrayIcon), TrayPin(String, HWND), Wifi(String, bool, f32), TailscaleToggle(bool), BluetoothToggle(bool), OpenBluetooth(i32, i32, f32, HWND), OpenBtSettings, ClearNotifs, DismissNotif(u32), OpenNotif(u32, String, HWND), Power(i32) }
+            enum ClickAct { Lang(HWND, HKL, HWND), Tray(TrayIcon), TrayPin(String, HWND), Wifi(String, bool, f32), TailscaleToggle(bool), BluetoothToggle(bool), BtDeviceToggle(String, bool), BtPair(String), BtScan, OpenBluetooth(i32, i32, f32, HWND), ClearNotifs, DismissNotif(u32), OpenNotif(u32, String, HWND), Power(i32) }
             let pick = FLYOUT_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let st = borrow.as_mut()?;
                 if st.kind == FlyoutKind::Volume {
                     st.vol_dragging = false;
+                    st.session_drag = None;
+                    ReleaseCapture();
                     return None;
                 }
                 if st.kind == FlyoutKind::Power {
@@ -795,24 +887,28 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         return Some(ClickAct::BluetoothToggle(st.bluetooth.on));
                     }
                     if y >= st.height - 1 - ftr_h {
-                        return Some(ClickAct::OpenBtSettings);
+                        st.bluetooth.scanning = true;
+                        return Some(ClickAct::BtScan);
                     }
                     if y > 1 + hdr_h && !st.bluetooth.devices.is_empty() {
-                        return Some(ClickAct::OpenBtSettings);
+                        let row_h = s(st.dpi, 34);
+                        let idx = ((y - (1 + hdr_h)) / row_h) as usize;
+                        if let Some(d) = st.bluetooth.devices.get_mut(idx) {
+                            let name = d.name.clone();
+                            if !d.paired {
+                                return Some(ClickAct::BtPair(name));
+                            }
+                            let was_conn = d.connected;
+                            d.connected = !was_conn;
+                            return Some(ClickAct::BtDeviceToggle(name, was_conn));
+                        }
                     }
                     return None;
                 } else if st.kind == FlyoutKind::Wifi {
                     let ts_h = if st.tailscale.installed { s(st.dpi, 38) } else { 0 };
-                    let bt_h = if st.bluetooth.available { s(st.dpi, 38) } else { 0 };
-                    let net_bottom = st.height - 1 - ts_h - bt_h;
-                    if st.tailscale.installed && y >= net_bottom + bt_h && y < st.height - 1 {
+                    let net_bottom = st.height - 1 - ts_h;
+                    if st.tailscale.installed && y >= net_bottom && y < st.height - 1 {
                         return Some(ClickAct::TailscaleToggle(st.tailscale.running));
-                    }
-                    if st.bluetooth.available && y >= net_bottom && y < net_bottom + bt_h {
-                        if x >= st.width - s(st.dpi, 58) {
-                            return Some(ClickAct::BluetoothToggle(st.bluetooth.on));
-                        }
-                        return Some(ClickAct::OpenBluetooth(st.target_x + st.width, st.target_y, st.dpi, st.bar_hwnd));
                     }
                     if !st.wifi.nets.is_empty() {
                         let start_y = 1 + s(st.dpi, 28);
@@ -876,15 +972,26 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
                         InvalidateRect(hwnd, std::ptr::null(), FALSE);
                         return 0;
                     }
+                    ClickAct::BtDeviceToggle(name, was_conn) => {
+                        toggle_bt_device(name, was_conn);
+                        InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        return 0;
+                    }
+                    ClickAct::BtPair(name) => {
+                        pair_bt_device(name);
+                        InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        return 0;
+                    }
+                    ClickAct::BtScan => {
+                        start_scan();
+                        SetTimer(hwnd, TIMER_BT_SCAN, 400, None);
+                        InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        return 0;
+                    }
                     ClickAct::OpenBluetooth(ar, ay, dpi, bar_hwnd) => {
                         DestroyWindow(hwnd);
                         toggle_flyout(FlyoutKind::Bluetooth, ar, ay, false, dpi, bar_hwnd);
                         return 0;
-                    }
-                    ClickAct::OpenBtSettings => {
-                        let op = wide("open");
-                        let exe = wide("DevicePairingWizard.exe");
-                        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), exe.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
                     }
                     ClickAct::ClearNotifs => {
                         clear_all_notifications();
@@ -979,6 +1086,41 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lpa
             0
         }
         WM_TIMER => {
+            if wparam == TIMER_BT_SCAN {
+                let snap = get_bluetooth_snapshot();
+                let mut done = false;
+                let mut new_h = 0;
+                let mut cur_w = 0;
+                FLYOUT_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if st.kind == FlyoutKind::Bluetooth {
+                            st.bluetooth = snap.clone();
+                            let hdr_h = s(st.dpi, 32);
+                            let ftr_h = s(st.dpi, 32);
+                            let body_h = if snap.devices.is_empty() {
+                                s(st.dpi, 54)
+                            } else {
+                                (snap.devices.len().min(7) as i32) * s(st.dpi, 34)
+                            };
+                            new_h = 2 + hdr_h + body_h + ftr_h;
+                            cur_w = st.width;
+                            st.height = new_h;
+                        } else {
+                            done = true;
+                        }
+                    } else {
+                        done = true;
+                    }
+                });
+                if new_h > 0 && cur_w > 0 {
+                    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, cur_w, new_h, 0x0002 | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                if done {
+                    KillTimer(hwnd, TIMER_BT_SCAN);
+                }
+                return 0;
+            }
             if wparam == TIMER_TRAY_WATCH {
                 extern "system" {
                     fn GetAsyncKeyState(v_key: i32) -> i16;
@@ -1106,6 +1248,7 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
         BluetoothSnapshot::default()
     };
     let (vol_pct, vol_muted) = if kind == FlyoutKind::Volume { get_volume() } else { (0, false) };
+    let sessions = if kind == FlyoutKind::Volume { list_audio_sessions() } else { Vec::new() };
     let update_pending = if kind == FlyoutKind::Power { is_update_pending() } else { false };
 
     let (w, h) = match kind {
@@ -1125,12 +1268,11 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
         }
         FlyoutKind::Wifi => {
             let ts_h = if tailscale.installed { s(dpi, 38) } else { 0 };
-            let bt_h = if bluetooth.available { s(dpi, 38) } else { 0 };
             if wifi.nets.is_empty() {
-                (s(dpi, 240), s(dpi, 56) + ts_h + bt_h)
+                (s(dpi, 240), s(dpi, 56) + ts_h)
             } else {
                 let rows = wifi.nets.len().min(7) as i32;
-                (s(dpi, 260), 2 + s(dpi, 28) + rows * s(dpi, 34) + ts_h + bt_h)
+                (s(dpi, 260), 2 + s(dpi, 28) + rows * s(dpi, 34) + ts_h)
             }
         }
         FlyoutKind::Bluetooth => {
@@ -1143,7 +1285,14 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
             };
             (s(dpi, 260), 2 + hdr_h + body_h + ftr_h)
         }
-        FlyoutKind::Volume => (s(dpi, 240), s(dpi, 88)),
+        FlyoutKind::Volume => {
+            let extra = if sessions.is_empty() {
+                0
+            } else {
+                6 + (sessions.len().min(6) as i32) * s(dpi, 42)
+            };
+            (s(dpi, 240), s(dpi, 88) + extra)
+        }
         FlyoutKind::Power => {
             let rows = power_items(update_pending).len() as i32;
             (s(dpi, 200), 2 + rows * s(dpi, 36))
@@ -1218,6 +1367,8 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
                 vol_pct,
                 vol_muted,
                 vol_dragging: false,
+                sessions,
+                session_drag: None,
                 update_pending,
                 hover_idx: -1,
                 anim_start: Instant::now(),
@@ -1255,6 +1406,9 @@ pub fn toggle_flyout(kind: FlyoutKind, anchor_right: i32, anchor_y: i32, bottom:
             InvalidateRect(hwnd, std::ptr::null(), FALSE);
             UpdateWindow(hwnd);
             time_begin_period(1);
+            if kind == FlyoutKind::Bluetooth {
+                SetTimer(hwnd, TIMER_BT_SCAN, 800, None);
+            }
             SetTimer(hwnd, TIMER_ANIM, 8, None);
         }
     }
