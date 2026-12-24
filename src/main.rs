@@ -164,6 +164,7 @@ struct AppState {
     bat_rect: RECT,
     wifi_rect: RECT,
     bt_rect: RECT,
+    nfc_enabled: bool,
     nfc_rect: RECT,
     nfc_active: bool,
     vol_rect: RECT,
@@ -663,8 +664,12 @@ impl AppState {
         gx -= icon_w;
         self.bt_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
         gx -= icon_w;
-        self.nfc_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
-        gx -= icon_w;
+        if self.nfc_enabled {
+            self.nfc_rect = RECT { left: gx - icon_w, top: 0, right: gx, bottom: self.height };
+            gx -= icon_w;
+        } else {
+            self.nfc_rect = RECT::default();
+        }
         self.bat_rect = RECT { left: gx - self.s(32), top: 0, right: gx, bottom: self.height };
         gx -= self.s(32);
         if self.mic_in_use {
@@ -732,7 +737,7 @@ impl AppState {
         if pt_in_rect(&self.bt_rect, x, y) {
             return HitTarget::Bluetooth;
         }
-        if pt_in_rect(&self.nfc_rect, x, y) {
+        if self.nfc_enabled && pt_in_rect(&self.nfc_rect, x, y) {
             return HitTarget::Nfc;
         }
         if pt_in_rect(&self.bat_rect, x, y) {
@@ -1308,10 +1313,12 @@ impl AppState {
             let bt_snap = bluetooth::get_bluetooth_snapshot();
             draw_glyph(self.mem_dc, &mut btr, "\u{E702}", if bt_snap.on { white } else { dim });
 
-            // NFC Drop toggle icon (accent when active, dim when idle)
-            let mut nfcr = self.nfc_rect;
-            let nfc_col = if self.nfc_active { Rgb::new(10, 132, 255).colorref() } else { dim };
-            draw_glyph(self.mem_dc, &mut nfcr, "\u{E72D}", nfc_col);
+            // NFC Drop toggle icon (opt-in via config.ini: nfc = true)
+            if self.nfc_enabled {
+                let mut nfcr = self.nfc_rect;
+                let nfc_col = if self.nfc_active { Rgb::new(10, 132, 255).colorref() } else { dim };
+                draw_glyph(self.mem_dc, &mut nfcr, "\u{E72D}", nfc_col);
+            }
 
             // Network icon: Ethernet/LAN glyph when LAN is connected, else Wi-Fi signal bars
             let mut wr = self.wifi_rect;
@@ -2362,6 +2369,7 @@ fn main() {
             bat_rect: RECT::default(),
             wifi_rect: RECT::default(),
             bt_rect: RECT::default(),
+            nfc_enabled: read_config_value("nfc").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false),
             nfc_rect: RECT::default(),
             nfc_active: false,
             vol_rect: RECT::default(),
